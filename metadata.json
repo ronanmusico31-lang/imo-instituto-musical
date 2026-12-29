@@ -1,0 +1,6 @@
+{
+  "name": "IMO - Instituto Musical Online",
+  "description": "Plataforma de educação musical premium com videoaulas, apostilas e suporte exclusivo.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

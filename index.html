@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="pt-BR" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="google" content="notranslate" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>IMO - Instituto Musical Online</title>
+    
+    <meta name="theme-color" content="#09090b" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+    <meta name="apple-mobile-web-app-title" content="IMO" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png?v=31" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/pwa-512x512.png?v=31" />
+    <link rel="shortcut icon" href="/pwa-192x192.png?v=31" />
+    <link rel="mask-icon" href="/mask-icon.svg" color="#06b6d4" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=31" />
+
+    <!-- Meta tags para redes sociais (WhatsApp, Facebook, Instagram) -->
+    <meta name="description" content="Portal do Aluno IMO - Instituto Musical Online. Apostilas, aulas e suporte exclusivo." />
+    
+    <!-- Open Graph / Facebook -->
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://bit.ly/portalimo" />
+    <meta property="og:title" content="IMO - Instituto Musical Online" />
+    <meta property="og:description" content="Acesse suas apostilas e materiais exclusivos do Instituto Musical Online." />
+    <meta property="og:image" content="https://i.ibb.co/WpdzQc0m/Untitled-design-1.jpg" />
+
+    <!-- Twitter -->
+    <meta property="twitter:card" content="summary_large_image" />
+    <meta property="twitter:url" content="https://bit.ly/portalimo" />
+    <meta property="twitter:title" content="IMO - Instituto Musical Online" />
+    <meta property="twitter:description" content="Acesse suas apostilas e materiais exclusivos do Instituto Musical Online." />
+    <meta property="twitter:image" content="https://i.ibb.co/WpdzQc0m/Untitled-design-1.jpg" />
+
+    <!-- Limpeza automática de cache e verificação instantânea de versão antes do app carregar -->
+    <script>
+      (function () {
+        try {
+          if (typeof window === "undefined") return;
+          var isIframe = false;
+          try {
+            isIframe = window.self !== window.top;
+          } catch (e) {
+            isIframe = true;
+          }
+          if (isIframe || !navigator.onLine) return;
+
+          var htmlBuildId = window.__IMO_HTML_BUILD_ID__;
+          if (!htmlBuildId) return;
+
+          function clearShellCaches() {
+            if (!("caches" in window)) return Promise.resolve();
+            return caches
+              .keys()
+              .then(function (keys) {
+                return Promise.all(
+                  keys
+                    .filter(function (k) {
+                      return (
+                        k.indexOf("imo-portal-") === 0 ||
+                        k.indexOf("imo-html-") === 0 ||
+                        k.indexOf("imo-assets-") === 0 ||
+                        k.indexOf("workbox-") === 0
+                      );
+                    })
+                    .map(function (k) {
+                      return caches.delete(k).catch(function () {
+                        return false;
+                      });
+                    })
+                );
+              })
+              .catch(function () {});
+          }
+
+          clearShellCaches();
+
+          fetch("/version.json?_t=" + Date.now(), {
+            cache: "no-store",
+            credentials: "include",
+            headers: { "Cache-Control": "no-cache, no-store, must-revalidate", Pragma: "no-cache" },
+          })
+            .then(function (res) {
+              return res.ok ? res.json() : null;
+            })
+            .then(function (data) {
+              if (!data || !data.buildId || data.buildId === htmlBuildId) return;
+              var guardKey = "imo_reloaded_for_build";
+              try {
+                if (sessionStorage.getItem(guardKey) === data.buildId) return;
+                sessionStorage.setItem(guardKey, data.buildId);
+              } catch (e) {}
+
+              var unregisterAll =
+                "serviceWorker" in navigator
+                  ? navigator.serviceWorker
+                      .getRegistrations()
+                      .then(function (regs) {
+                        return Promise.all(
+                          regs.map(function (r) {
+                            return r.unregister().catch(function () {
+                              return false;
+                            });
+                          })
+                        );
+                      })
+                      .catch(function () {})
+                  : Promise.resolve();
+
+              return Promise.all([unregisterAll, clearShellCaches()]).then(function () {
+                var ts = String(Date.now());
+                var url = new URL(window.location.href);
+                url.searchParams.set("_v", data.buildId);
+                url.searchParams.set("_t", ts);
+                window.location.replace(url.toString());
+              });
+            })
+            .catch(function () {});
+        } catch (err) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-zinc-950 text-zinc-100 antialiased overflow-x-hidden">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

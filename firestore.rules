@@ -1,0 +1,1521 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Is the user authenticated?
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Is the authenticated user the owner of this userId based on UID or Email
+    function isOwner(userId) {
+      return isAuthenticated() && (
+        request.auth.uid == userId ||
+        (request.auth.token.email != null && (
+          (resource != null && resource.data.get('email', '') is string && resource.data.get('email', '').lower() == request.auth.token.email.lower()) ||
+          userId == "pre_teacher_" + request.auth.token.email.lower() ||
+          userId == request.auth.token.email.lower()
+        ))
+      );
+    }
+
+    // Retrieve active user document data
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Strict admin check: ONLY the two official IMO admin emails are administrators
+    function isAdmin() {
+      return isAuthenticated() &&
+        request.auth.token.email != null && (
+          request.auth.token.email.lower() == "ronanmusico31@gmail.com" ||
+          request.auth.token.email.lower() == "imo.institutomusical@gmail.com"
+        );
+    }
+
+    // Is the user a registered teacher (or system admin)
+    function isTeacher() {
+      return isAuthenticated() && (
+        isAdmin() ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         getUserData().get('role', '') == "teacher")
+      );
+    }
+
+    function hasPreRegisteredTeacherDoc() {
+      return isAuthenticated() &&
+        request.auth.token.email != null && (
+          (exists(/databases/$(database)/documents/users/$("pre_teacher_" + request.auth.token.email.lower())) &&
+           get(/databases/$(database)/documents/users/$("pre_teacher_" + request.auth.token.email.lower())).data.get('role', '') == "teacher") ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+           get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '') == "teacher")
+        );
+    }
+
+    function hasPreRegisteredStudentDoc() {
+      return isAuthenticated() &&
+        request.auth.token.email != null &&
+        exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+        get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', 'student') == "student";
+    }
+
+    // Users Collection rules
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && (
+        isAdmin() ||
+        (isOwner(userId) && (
+          (request.resource.data.get('role', 'student') == "student" && (
+            hasPreRegisteredStudentDoc() ||
+            (request.resource.data.get('isEnrolled', false) != true &&
+             request.resource.data.get('monthlyPaymentStatus', 'not_enrolled') != "paid" &&
+             request.resource.data.get('insanosApprovalStatus', '') != "approved" &&
+             request.resource.data.get('insanosFullAccess', false) != true &&
+             request.resource.data.get('gborgesApprovalStatus', '') != "approved")
+          )) ||
+          (request.resource.data.get('role', '') == "teacher" && hasPreRegisteredTeacherDoc())
+        ))
+      );
+      allow update: if isAuthenticated() && (
+        isAdmin() ||
+        (isOwner(userId) && (
+          (request.resource.data.get('role', 'student') == "student" &&
+            (request.resource.data.get('isEnrolled', false) != true ||
+              (resource != null && resource.data.get('isEnrolled', false) == true)) &&
+            (request.resource.data.get('monthlyPaymentStatus', 'not_enrolled') != "paid" ||
+              (resource != null && resource.data.get('monthlyPaymentStatus', '') == "paid")) &&
+            (request.resource.data.get('insanosApprovalStatus', '') != "approved" ||
+              (resource != null && resource.data.get('insanosApprovalStatus', '') == "approved")) &&
+            (request.resource.data.get('insanosFullAccess', false) != true ||
+              (resource != null && resource.data.get('insanosFullAccess', false) == true)) &&
+            (request.resource.data.get('gborgesApprovalStatus', '') != "approved" ||
+              (resource != null && resource.data.get('gborgesApprovalStatus', '') == "approved"))
+          ) ||
+          (request.resource.data.get('role', '') == "teacher" && (
+            (resource != null && resource.data.get('role', '') == "teacher") ||
+            hasPreRegisteredTeacherDoc()
+          ))
+        )) ||
+        (isTeacher() &&
+          resource.data.get('role', '') == "student" &&
+          request.resource.data.get('role', '') == "student" &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attendanceRecord'])
+        )
+      );
+      allow delete: if isAuthenticated() && (isOwner(userId) || isAdmin());
+    }
+
+    // Live Rooms rules
+    match /live_rooms/{roomId} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated() && (
+        isAdmin() ||
+        isTeacher()
+      );
+    }
+
+    // WebRTC connection signaling handshake subcollection
+    match /live_rooms/{roomId}/webrtc_handshake/{documentId} {
+      allow read, write: if isAuthenticated();
+    }
+
+    // WebRTC connection candidates subcollections
+    match /live_rooms/{roomId}/candidates_student/{documentId} {
+      allow read, write: if isAuthenticated();
+    }
+
+    match /live_rooms/{roomId}/candidates_teacher/{documentId} {
+      allow read, write: if isAuthenticated();
+    }
+
+    match /live_rooms/{roomId}/student_candidates/{documentId} {
+      allow read, write: if isAuthenticated();
+    }
+
+    match /live_rooms/{roomId}/teacher_candidates/{documentId} {
+      allow read, write: if isAuthenticated();
+    }
+
+    // Payments rules
+    match /payments/{paymentId} {
+      allow read: if isAuthenticated();
+      allow write: if isAdmin();
+    }
+
+    // Stripe checkout customers rules
+    match /customers/{customerId} {
+      allow read, write: if isOwner(customerId) || isAdmin();
+      
+      match /checkout_sessions/{sessionId} {
+        allow read, write: if isOwner(customerId) || isAdmin();
+      }
+      match /subscriptions/{subscriptionId} {
+        allow read: if isOwner(customerId) || isAdmin();
+      }
+      match /payments/{payId} {
+        allow read: if isOwner(customerId) || isAdmin();
+      }
+    }
+
+    // Products and Prices (Stripe Extension)
+    match /products/{productId} {
+      allow read: if true;
+      match /prices/{priceId} {
+        allow read: if true;
+      }
+    }
+
+    // Schedules (Calendar slots)
+    match /schedules/{scheduleId} {
+      allow read, write: if isAuthenticated();
+    }
+
+    // Teacher Applications
+    match /teacher_applications/{applicationId} {
+      allow create: if true;
+      allow read, update, delete: if isAdmin();
+    }
+
+    function isValidChatId(chatId) {
+      return chatId is string && chatId.size() <= 128 && chatId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidChatAttachmentMeta(att) {
+      return att is map &&
+        att.keys().hasAll(['id', 'name', 'mimeType', 'kind', 'size', 'chunkCount']) &&
+        att.keys().hasOnly(['id', 'name', 'mimeType', 'kind', 'size', 'chunkCount']) &&
+        isValidChatId(att.id) &&
+        att.name is string && att.name.size() > 0 && att.name.size() <= 180 &&
+        att.mimeType is string && att.mimeType.size() > 0 && att.mimeType.size() <= 120 &&
+        att.kind in ['image', 'video', 'pdf', 'audio', 'document'] &&
+        (att.size is int || att.size is float) && att.size > 0 && att.size <= 20971520 &&
+        (att.chunkCount is int || att.chunkCount is float) && att.chunkCount >= 1 && att.chunkCount <= 45;
+    }
+
+    function isValidAdminStudentChat(data) {
+      return data.keys().hasAll(['chatRoomId', 'channel', 'studentId', 'studentName', 'senderId', 'senderName', 'senderRole', 'text']) &&
+        data.keys().hasOnly([
+          'chatRoomId', 'channel', 'studentId', 'studentName', 'studentEmail',
+          'teacherId', 'teacherName', 'teacherEmail', 'senderId', 'senderEmail',
+          'senderName', 'senderRole', 'text', 'classLink', 'attachment', 'createdAt'
+        ]) &&
+        data.channel == 'admin_student' &&
+        data.chatRoomId is string && data.chatRoomId.size() > 0 && data.chatRoomId.size() <= 200 &&
+        data.studentId is string && data.studentId.size() > 0 && data.studentId.size() <= 128 &&
+        data.studentName is string && data.studentName.size() <= 200 &&
+        (!('studentEmail' in data) || (data.studentEmail is string && data.studentEmail.size() <= 200)) &&
+        (!('teacherId' in data) || (data.teacherId is string && data.teacherId.size() <= 128)) &&
+        (!('teacherName' in data) || (data.teacherName is string && data.teacherName.size() <= 200)) &&
+        (!('teacherEmail' in data) || (data.teacherEmail is string && data.teacherEmail.size() <= 200)) &&
+        data.senderId is string && data.senderId == request.auth.uid && data.senderId.size() <= 128 &&
+        (!('senderEmail' in data) || (data.senderEmail is string && data.senderEmail.size() <= 200)) &&
+        data.senderName is string && data.senderName.size() <= 200 &&
+        data.senderRole in ['student', 'admin'] &&
+        data.text is string && data.text.size() <= 5000 &&
+        (!('classLink' in data) || (data.classLink is string && data.classLink.size() <= 1000)) &&
+        (!('attachment' in data) || isValidChatAttachmentMeta(data.attachment)) &&
+        (!('createdAt' in data) || data.createdAt == request.time);
+    }
+
+    // Private Chats (Chat entre Professor e Aluno supervisionado pela Administração, e Admin-Professor)
+    match /private_chats/{chatId} {
+      allow read: if isAdmin() || isTeacher() || (isAuthenticated() && resource.data.get('studentId', '') == request.auth.uid);
+      allow create: if isAuthenticated() && (
+        isAdmin() ||
+        (isTeacher() && request.resource.data.get('senderId', '') == request.auth.uid) ||
+        (request.resource.data.get('studentId', '') == request.auth.uid &&
+         request.resource.data.get('senderId', '') == request.auth.uid &&
+         request.resource.data.get('senderRole', '') == 'student')
+      );
+      allow update: if isAdmin();
+      allow delete: if isAdmin() || (isTeacher() && resource.data.get('senderId', '') == request.auth.uid);
+    }
+
+    // Admin <-> Student Strictly Private Chats (Invisível para Professores)
+    match /admin_student_chats/{chatId} {
+      allow get: if isValidChatId(chatId) && (isAdmin() || (isAuthenticated() && resource.data.get('studentId', '') == request.auth.uid));
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.get('studentId', '') == request.auth.uid);
+      allow create: if isAuthenticated() &&
+        isValidChatId(chatId) &&
+        isValidAdminStudentChat(request.resource.data) && (
+          isAdmin() ||
+          (request.resource.data.studentId == request.auth.uid && request.resource.data.senderRole == 'student')
+        );
+      allow update: if isAdmin() && isValidChatId(chatId) && isValidAdminStudentChat(request.resource.data);
+      allow delete: if isAdmin() && isValidChatId(chatId);
+    }
+
+    // Study Schedules (Cronogramas de Estudo Individualizados)
+    match /study_schedules/{studentId} {
+      allow read, write: if isAuthenticated();
+    }
+
+    // Analytics rules for page views and unique visitors
+    match /analytics/{docId} {
+      allow read, write: if true;
+    }
+
+    function isValidSettingId(settingId) {
+      return settingId is string && settingId.size() <= 128 && settingId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptionalUrlField(data, field) {
+      return !(field in data) || (data[field] is string && data[field].size() <= 500);
+    }
+
+    function isValidSocialLinks(data) {
+      return data.keys().hasOnly(['youtube', 'radio', 'instagram', 'facebook', 'tiktok', 'telegram', 'website', 'updatedAt', 'updatedBy']) &&
+        isOptionalUrlField(data, 'youtube') &&
+        isOptionalUrlField(data, 'radio') &&
+        isOptionalUrlField(data, 'instagram') &&
+        isOptionalUrlField(data, 'facebook') &&
+        isOptionalUrlField(data, 'tiktok') &&
+        isOptionalUrlField(data, 'telegram') &&
+        isOptionalUrlField(data, 'website') &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200)) &&
+        (!('updatedAt' in data) || data.updatedAt is string || data.updatedAt is timestamp);
+    }
+
+    // School Settings (Official Social Media Links configurable by admins)
+    match /school_settings/{settingId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAdmin() && isValidSettingId(settingId) && isValidSocialLinks(request.resource.data);
+      allow delete: if isAdmin() && isValidSettingId(settingId);
+    }
+
+    // Strict Single-Owner Check for Private External School Workspace ("Gborges")
+    // Nobody else (no teachers, no students, no other admins/secretaria) can read or write these collections.
+    function isGborgesOwner() {
+      return isAuthenticated() &&
+        request.auth.token.email != null &&
+        request.auth.token.email.lower() == "ronanmusico31@gmail.com";
+    }
+
+    function isValidGborgesId(docId) {
+      return docId is string && docId.size() > 0 && docId.size() <= 128 && docId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCoursesList(data) {
+      return !('courses' in data) || (
+        data.courses is list &&
+        data.courses.size() <= 30 &&
+        (data.courses.size() == 0 || (data.courses[0] is string && data.courses[0].size() > 0 && data.courses[0].size() <= 80))
+      );
+    }
+
+    function isValidGborgesStudent(data) {
+      return data.keys().hasAll(['id', 'name', 'schoolName', 'billingType', 'tuitionValue', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'phone', 'instrument', 'courses', 'schoolName',
+          'billingType', 'tuitionValue', 'dueDay', 'firstDueMonth', 'status',
+          'weeklySlots', 'notes', 'linkedUserUid', 'email', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidGborgesId(data.id) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 40)) &&
+        (!('instrument' in data) || (data.instrument is string && data.instrument.size() <= 400)) &&
+        isValidCoursesList(data) &&
+        data.schoolName is string && data.schoolName.size() > 0 && data.schoolName.size() <= 80 &&
+        data.billingType in ['mensal', 'por_aula'] &&
+        (data.tuitionValue is int || data.tuitionValue is float) && data.tuitionValue >= 0 &&
+        (!('dueDay' in data) || ((data.dueDay is int || data.dueDay is float) && data.dueDay >= 1 && data.dueDay <= 31)) &&
+        (!('firstDueMonth' in data) || (data.firstDueMonth is string && data.firstDueMonth.size() <= 7 && data.firstDueMonth.matches('^[0-9]{4}-[0-9]{2}$'))) &&
+        data.status in ['Ativo', 'Pausado', 'Encerrado'] &&
+        (!('weeklySlots' in data) || (data.weeklySlots is list && data.weeklySlots.size() <= 30)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+        (!('linkedUserUid' in data) || (data.linkedUserUid is string && data.linkedUserUid.size() <= 128)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidGborgesSchedule(data) {
+      return data.keys().hasAll(['id', 'day', 'hourRange', 'studentIds']) &&
+        data.keys().hasOnly(['id', 'day', 'hourRange', 'activity', 'notes', 'studentIds', 'manualBlock', 'updatedAt']) &&
+        isValidGborgesId(data.id) &&
+        data.day in ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo'] &&
+        data.hourRange is string && data.hourRange.size() > 0 && data.hourRange.size() <= 30 &&
+        (!('activity' in data) || (data.activity is string && data.activity.size() <= 120)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+        data.studentIds is list && data.studentIds.size() <= 20 &&
+        (!('manualBlock' in data) || data.manualBlock is bool) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidGborgesPayment(data) {
+      return data.keys().hasAll(['id', 'monthKey', 'studentId', 'studentName', 'billingType', 'unitValue', 'lessonsCount', 'expectedAmount', 'paidAmount', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'monthKey', 'studentId', 'studentName', 'billingType',
+          'unitValue', 'lessonsCount', 'expectedAmount', 'paidAmount',
+          'dueDay', 'dueMonth', 'status', 'paymentMethod', 'paidAt', 'notes', 'updatedAt'
+        ]) &&
+        isValidGborgesId(data.id) &&
+        data.monthKey is string && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
+        isValidGborgesId(data.studentId) &&
+        data.studentName is string && data.studentName.size() > 0 && data.studentName.size() <= 150 &&
+        data.billingType in ['mensal', 'por_aula'] &&
+        (data.unitValue is int || data.unitValue is float) && data.unitValue >= 0 &&
+        (data.lessonsCount is int || data.lessonsCount is float) && data.lessonsCount >= 0 && data.lessonsCount <= 100 &&
+        (data.expectedAmount is int || data.expectedAmount is float) && data.expectedAmount >= 0 &&
+        (data.paidAmount is int || data.paidAmount is float) && data.paidAmount >= 0 &&
+        (!('dueDay' in data) || ((data.dueDay is int || data.dueDay is float) && data.dueDay >= 1 && data.dueDay <= 31)) &&
+        (!('dueMonth' in data) || (data.dueMonth is string && data.dueMonth.size() <= 7 && data.dueMonth.matches('^[0-9]{4}-[0-9]{2}$'))) &&
+        data.status in ['pago', 'pendente', 'parcial'] &&
+        (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 60)) &&
+        (!('paidAt' in data) || (data.paidAt is string && data.paidAt.size() <= 40)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidAvailabilityLock(data) {
+      return data.keys().hasAll(['id', 'day', 'hourRange', 'blocked']) &&
+        data.keys().hasOnly(['id', 'day', 'hourRange', 'blocked', 'updatedAt']) &&
+        isValidGborgesId(data.id) &&
+        data.day in ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo'] &&
+        data.hourRange is string && data.hourRange.size() > 0 && data.hourRange.size() <= 30 &&
+        data.blocked is bool &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    match /gborges_students/{studentId} {
+      allow get: if isGborgesOwner() && isValidGborgesId(studentId);
+      allow list: if isGborgesOwner();
+      allow create, update: if isGborgesOwner() && isValidGborgesId(studentId) && isValidGborgesStudent(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidGborgesId(studentId);
+    }
+
+    match /gborges_schedules/{slotId} {
+      allow get: if isGborgesOwner() && isValidGborgesId(slotId);
+      allow list: if isGborgesOwner();
+      allow create, update: if isGborgesOwner() && isValidGborgesId(slotId) && isValidGborgesSchedule(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidGborgesId(slotId);
+    }
+
+    match /gborges_payments/{paymentId} {
+      allow get: if isGborgesOwner() && isValidGborgesId(paymentId);
+      allow list: if isGborgesOwner();
+      allow create, update: if isGborgesOwner() && isValidGborgesId(paymentId) && isValidGborgesPayment(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidGborgesId(paymentId);
+    }
+
+    // Sanitized schedule availability locks (exposes ONLY day/hourRange/blocked, zero student/school PII)
+    match /ronan_availability_locks/{slotId} {
+      allow get: if isAuthenticated() && isValidGborgesId(slotId);
+      allow list: if isAuthenticated();
+      allow create, update: if isGborgesOwner() && isValidGborgesId(slotId) && isValidAvailabilityLock(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidGborgesId(slotId);
+    }
+
+    function isValidDateId(dateId) {
+      return dateId is string && dateId.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidSchoolClosure(data) {
+      return data.keys().hasAll(['id', 'dateStr', 'reason']) &&
+        data.keys().hasOnly(['id', 'dateStr', 'reason', 'updatedAt', 'updatedBy']) &&
+        isValidDateId(data.id) &&
+        isValidDateId(data.dateStr) &&
+        data.id == data.dateStr &&
+        data.reason is string && data.reason.size() > 0 && data.reason.size() <= 150 &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50)) &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200));
+    }
+
+    function isValidGborgesAttendance(data) {
+      return data.keys().hasAll(['id', 'studentId', 'records']) &&
+        data.keys().hasOnly(['id', 'studentId', 'records', 'updatedAt']) &&
+        isValidGborgesId(data.id) &&
+        isValidGborgesId(data.studentId) &&
+        data.id == data.studentId &&
+        data.records is map && data.records.size() <= 500 &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidGborgesClosure(data) {
+      return data.keys().hasAll(['id', 'dateStr', 'reason']) &&
+        data.keys().hasOnly(['id', 'dateStr', 'reason', 'updatedAt']) &&
+        isValidDateId(data.id) &&
+        isValidDateId(data.dateStr) &&
+        data.id == data.dateStr &&
+        data.reason is string && data.reason.size() > 0 && data.reason.size() <= 150 &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    // IMO Holidays / School Closed Days
+    match /imo_school_closures/{dateStr} {
+      allow get: if isAuthenticated() && isValidDateId(dateStr);
+      allow list: if isAuthenticated();
+      allow create, update: if (isAdmin() || isTeacher()) && isValidDateId(dateStr) && isValidSchoolClosure(request.resource.data);
+      allow delete: if (isAdmin() || isTeacher()) && isValidDateId(dateStr);
+    }
+
+    // Gborges Isolated Attendance Records (Owner Only)
+    match /gborges_attendance/{studentId} {
+      allow get: if isGborgesOwner() && isValidGborgesId(studentId);
+      allow list: if isGborgesOwner();
+      allow create, update: if isGborgesOwner() && isValidGborgesId(studentId) && isValidGborgesAttendance(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidGborgesId(studentId);
+    }
+
+    // Gborges Isolated Holidays / School Closed Days (Owner Only)
+    match /gborges_closures/{dateStr} {
+      allow get: if isGborgesOwner() && isValidDateId(dateStr);
+      allow list: if isGborgesOwner();
+      allow create, update: if isGborgesOwner() && isValidDateId(dateStr) && isValidGborgesClosure(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidDateId(dateStr);
+    }
+
+    // Strict Single-Owner Isolated Collections for Escola de Música Mellodias (ronanmusico31@gmail.com ONLY)
+    match /mellodias_students/{studentId} {
+      allow get: if isGborgesOwner() && isValidGborgesId(studentId);
+      allow list: if isGborgesOwner();
+      allow create, update: if isGborgesOwner() && isValidGborgesId(studentId) && isValidGborgesStudent(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidGborgesId(studentId);
+    }
+
+    match /mellodias_schedules/{slotId} {
+      allow get: if isGborgesOwner() && isValidGborgesId(slotId);
+      allow list: if isGborgesOwner();
+      allow create, update: if isGborgesOwner() && isValidGborgesId(slotId) && isValidGborgesSchedule(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidGborgesId(slotId);
+    }
+
+    match /mellodias_payments/{paymentId} {
+      allow get: if isGborgesOwner() && isValidGborgesId(paymentId);
+      allow list: if isGborgesOwner();
+      allow create, update: if isGborgesOwner() && isValidGborgesId(paymentId) && isValidGborgesPayment(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidGborgesId(paymentId);
+    }
+
+    match /mellodias_attendance/{studentId} {
+      allow get: if isGborgesOwner() && isValidGborgesId(studentId);
+      allow list: if isGborgesOwner();
+      allow create, update: if isGborgesOwner() && isValidGborgesId(studentId) && isValidGborgesAttendance(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidGborgesId(studentId);
+    }
+
+    match /mellodias_closures/{dateStr} {
+      allow get: if isGborgesOwner() && isValidDateId(dateStr);
+      allow list: if isGborgesOwner();
+      allow create, update: if isGborgesOwner() && isValidDateId(dateStr) && isValidGborgesClosure(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidDateId(dateStr);
+    }
+
+    function isValidEventId(eventId) {
+      return eventId is string && eventId.size() > 0 && eventId.size() <= 128 && eventId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidAcademicEvent(data) {
+      return data.keys().hasAll(['id', 'title', 'dateStr', 'category']) &&
+        data.keys().hasOnly([
+          'id', 'title', 'dateStr', 'endDateStr', 'time', 'category',
+          'location', 'description', 'link', 'highlight',
+          'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isValidEventId(data.id) &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 150 &&
+        isValidDateId(data.dateStr) &&
+        (!('endDateStr' in data) || data.endDateStr == '' || isValidDateId(data.endDateStr)) &&
+        (!('time' in data) || (data.time is string && data.time.size() <= 40)) &&
+        data.category in ['academico', 'cultural', 'musica', 'entretenimento', 'workshop', 'recesso'] &&
+        (!('location' in data) || (data.location is string && data.location.size() <= 200)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 1500)) &&
+        (!('link' in data) || (data.link is string && data.link.size() <= 500 && (data.link == '' || data.link.matches('^https?://.*')))) &&
+        (!('highlight' in data) || data.highlight is bool) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50)) &&
+        (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 200));
+    }
+
+    // IMO Academic, Cultural, Music & Entertainment Calendar
+    // Visible to all authenticated users (students, teachers, admins); writable strictly by IMO admins only.
+    match /imo_academic_events/{eventId} {
+      allow get: if isAuthenticated() && isValidEventId(eventId);
+      allow list: if isAuthenticated();
+      allow create, update: if isAdmin() && isValidEventId(eventId) && request.resource.data.id == eventId && isValidAcademicEvent(request.resource.data);
+      allow delete: if isAdmin() && isValidEventId(eventId);
+    }
+
+    // Isolated Collections for IMO x Insanos MC & Lokas MC (IMO Admins: ronanmusico31@gmail.com & imo.institutomusical@gmail.com)
+    function isValidInsanosStudent(data) {
+      return data.keys().hasAll(['id', 'name', 'memberGroup', 'modality', 'planId', 'billingType', 'baseImoValue', 'discountPercent', 'tuitionValue', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'phone', 'instrument', 'courses', 'memberGroup', 'titularName', 'division',
+          'modality', 'isInclusive', 'planId', 'billingType', 'baseImoValue', 'discountPercent',
+          'tuitionValue', 'dueDay', 'firstDueMonth', 'status', 'weeklySlots', 'notes', 'linkedUserUid', 'email',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidGborgesId(data.id) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 40)) &&
+        (!('instrument' in data) || (data.instrument is string && data.instrument.size() <= 400)) &&
+        isValidCoursesList(data) &&
+        data.memberGroup in ['Insanos MC', 'Lokas MC', 'Cônjuge', 'Filho(a)'] &&
+        (!('titularName' in data) || (data.titularName is string && data.titularName.size() <= 120)) &&
+        (!('division' in data) || (data.division is string && data.division.size() <= 80)) &&
+        data.modality in ['Online', 'Presencial'] &&
+        (!('isInclusive' in data) || data.isInclusive is bool) &&
+        data.planId in ['mensal_online', 'mensal_presencial', 'avulsa', 'personalizado'] &&
+        data.billingType in ['mensal', 'por_aula'] &&
+        (data.baseImoValue is int || data.baseImoValue is float) && data.baseImoValue >= 0 &&
+        (data.discountPercent is int || data.discountPercent is float) && data.discountPercent >= 0 && data.discountPercent <= 100 &&
+        (data.tuitionValue is int || data.tuitionValue is float) && data.tuitionValue >= 0 &&
+        (!('dueDay' in data) || ((data.dueDay is int || data.dueDay is float) && data.dueDay >= 1 && data.dueDay <= 31)) &&
+        (!('firstDueMonth' in data) || (data.firstDueMonth is string && data.firstDueMonth.size() <= 7 && data.firstDueMonth.matches('^[0-9]{4}-[0-9]{2}$'))) &&
+        data.status in ['Ativo', 'Pausado', 'Encerrado'] &&
+        (!('weeklySlots' in data) || (data.weeklySlots is list && data.weeklySlots.size() <= 30)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+        (!('linkedUserUid' in data) || (data.linkedUserUid is string && data.linkedUserUid.size() <= 128)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidInsanosRequest(data) {
+      return data.keys().hasAll(['id', 'uid', 'name', 'email', 'memberGroup', 'modality', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'uid', 'name', 'email', 'phone', 'memberGroup', 'titularName', 'division',
+          'instrument', 'courses', 'modality', 'isInclusive', 'status', 'notes', 'linkedStudentId',
+          'reviewedBy', 'reviewedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidGborgesId(data.id) &&
+        isValidGborgesId(data.uid) &&
+        data.id == data.uid &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
+        data.email is string && data.email.size() > 0 && data.email.size() <= 200 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 40)) &&
+        data.memberGroup in ['Insanos MC', 'Lokas MC', 'Cônjuge', 'Filho(a)'] &&
+        (!('titularName' in data) || (data.titularName is string && data.titularName.size() <= 120)) &&
+        (!('division' in data) || (data.division is string && data.division.size() <= 80)) &&
+        (!('instrument' in data) || (data.instrument is string && data.instrument.size() <= 400)) &&
+        isValidCoursesList(data) &&
+        data.modality in ['Online', 'Presencial'] &&
+        (!('isInclusive' in data) || data.isInclusive is bool) &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        (!('linkedStudentId' in data) || (data.linkedStudentId is string && data.linkedStudentId.size() <= 128)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 200)) &&
+        (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 50)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    match /insanos_students/{studentId} {
+      allow get: if isAdmin() && isValidGborgesId(studentId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidGborgesId(studentId) && isValidInsanosStudent(request.resource.data);
+      allow delete: if isAdmin() && isValidGborgesId(studentId);
+    }
+
+    match /insanos_schedules/{slotId} {
+      allow get: if isAdmin() && isValidGborgesId(slotId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidGborgesId(slotId) && isValidGborgesSchedule(request.resource.data);
+      allow delete: if isAdmin() && isValidGborgesId(slotId);
+    }
+
+    match /insanos_payments/{paymentId} {
+      allow get: if isAdmin() && isValidGborgesId(paymentId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidGborgesId(paymentId) && isValidGborgesPayment(request.resource.data);
+      allow delete: if isAdmin() && isValidGborgesId(paymentId);
+    }
+
+    match /insanos_attendance/{studentId} {
+      allow get: if isAdmin() && isValidGborgesId(studentId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidGborgesId(studentId) && isValidGborgesAttendance(request.resource.data);
+      allow delete: if isAdmin() && isValidGborgesId(studentId);
+    }
+
+    match /insanos_closures/{dateStr} {
+      allow get: if isAdmin() && isValidDateId(dateStr);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidDateId(dateStr) && isValidGborgesClosure(request.resource.data);
+      allow delete: if isAdmin() && isValidDateId(dateStr);
+    }
+
+    // Insanos MC / Lokas MC Login Verification Requests (listed and managed by IMO Admins)
+    match /insanos_requests/{reqId} {
+      allow get: if isValidGborgesId(reqId) && (
+        isAdmin() ||
+        (isAuthenticated() && request.auth.uid == reqId)
+      );
+      allow list: if isAdmin();
+      allow create: if isValidGborgesId(reqId) && isValidInsanosRequest(request.resource.data) && (
+        isAdmin() ||
+        (isAuthenticated() &&
+          request.auth.uid == reqId &&
+          request.resource.data.uid == request.auth.uid &&
+          request.resource.data.status == 'pending' &&
+          !('linkedStudentId' in request.resource.data) &&
+          !('reviewedBy' in request.resource.data) &&
+          !('reviewedAt' in request.resource.data))
+      );
+      allow update: if isValidGborgesId(reqId) && isValidInsanosRequest(request.resource.data) && (
+        isAdmin() ||
+        (isAuthenticated() &&
+          request.auth.uid == reqId &&
+          resource != null &&
+          resource.data.uid == request.auth.uid &&
+          resource.data.status == 'pending' &&
+          request.resource.data.uid == request.auth.uid &&
+          request.resource.data.status == 'pending' &&
+          (!('createdAt' in resource.data) || request.resource.data.get('createdAt', '') == resource.data.createdAt) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'phone', 'memberGroup', 'titularName', 'division',
+            'instrument', 'courses', 'modality', 'isInclusive', 'notes', 'updatedAt'
+          ]))
+      );
+      allow delete: if isAdmin() && isValidGborgesId(reqId);
+    }
+
+    function isValidGborgesRequest(data) {
+      return data.keys().hasAll(['id', 'uid', 'name', 'email', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'uid', 'name', 'email', 'phone', 'instrument', 'courses',
+          'status', 'notes', 'linkedStudentId',
+          'reviewedBy', 'reviewedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidGborgesId(data.id) &&
+        isValidGborgesId(data.uid) &&
+        data.id == data.uid &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
+        data.email is string && data.email.size() > 0 && data.email.size() <= 200 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 40)) &&
+        (!('instrument' in data) || (data.instrument is string && data.instrument.size() <= 400)) &&
+        isValidCoursesList(data) &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        (!('linkedStudentId' in data) || (data.linkedStudentId is string && data.linkedStudentId.size() <= 128)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 200)) &&
+        (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 50)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    // Gborges Student Requests (manual/owner-managed strictly by ronanmusico31@gmail.com ONLY; no self-signup)
+    match /gborges_requests/{reqId} {
+      allow get: if isValidGborgesId(reqId) && (
+        isGborgesOwner() ||
+        (isAuthenticated() && request.auth.uid == reqId)
+      );
+      allow list: if isGborgesOwner();
+      allow create: if isGborgesOwner() && isValidGborgesId(reqId) && isValidGborgesRequest(request.resource.data);
+      allow update: if isGborgesOwner() && isValidGborgesId(reqId) && isValidGborgesRequest(request.resource.data);
+      allow delete: if isGborgesOwner() && isValidGborgesId(reqId);
+    }
+
+    function isValidExclusiveSchoolChat(data, expectedSchool) {
+      return data.keys().hasAll(['chatRoomId', 'school', 'studentUid', 'studentName', 'senderId', 'senderName', 'senderRole', 'text']) &&
+        data.keys().hasOnly([
+          'chatRoomId', 'school', 'studentUid', 'studentRecordId',
+          'studentName', 'studentEmail', 'senderId', 'senderEmail',
+          'senderName', 'senderRole', 'text', 'classLink', 'attachment', 'createdAt'
+        ]) &&
+        data.school == expectedSchool &&
+        data.chatRoomId is string && data.chatRoomId.size() > 0 && data.chatRoomId.size() <= 200 &&
+        data.studentUid is string && data.studentUid.size() > 0 && data.studentUid.size() <= 128 &&
+        (!('studentRecordId' in data) || (data.studentRecordId is string && data.studentRecordId.size() <= 128)) &&
+        data.studentName is string && data.studentName.size() > 0 && data.studentName.size() <= 200 &&
+        (!('studentEmail' in data) || (data.studentEmail is string && data.studentEmail.size() <= 200)) &&
+        data.senderId is string && data.senderId == request.auth.uid && data.senderId.size() <= 128 &&
+        (!('senderEmail' in data) || (data.senderEmail is string && data.senderEmail.size() <= 200)) &&
+        data.senderName is string && data.senderName.size() > 0 && data.senderName.size() <= 200 &&
+        data.senderRole in ['student', 'owner'] &&
+        data.text is string && data.text.size() <= 5000 &&
+        (!('classLink' in data) || (data.classLink is string && data.classLink.size() <= 1000)) &&
+        (!('attachment' in data) || isValidChatAttachmentMeta(data.attachment)) &&
+        (!('createdAt' in data) || data.createdAt == request.time || data.createdAt is timestamp);
+    }
+
+    // Exclusive Isolated Chat for Gborges Students <-> Prof. Ronan (100% separated from IMO)
+    match /gborges_chats/{msgId} {
+      allow get: if isValidChatId(msgId) && (
+        isGborgesOwner() ||
+        (isAuthenticated() &&
+         resource.data.get('studentUid', '') == request.auth.uid &&
+         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         getUserData().get('gborgesApprovalStatus', '') == 'approved')
+      );
+      allow list: if isGborgesOwner() || (isAuthenticated() && resource.data.get('studentUid', '') == request.auth.uid);
+      allow create: if isAuthenticated() &&
+        isValidChatId(msgId) &&
+        isValidExclusiveSchoolChat(request.resource.data, 'gborges') && (
+          (isGborgesOwner() && request.resource.data.senderRole == 'owner') ||
+          (request.resource.data.studentUid == request.auth.uid &&
+           request.resource.data.senderId == request.auth.uid &&
+           request.resource.data.senderRole == 'student' &&
+           exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+           getUserData().get('gborgesApprovalStatus', '') == 'approved')
+        );
+      allow update: if isGborgesOwner() && isValidChatId(msgId) && isValidExclusiveSchoolChat(request.resource.data, 'gborges');
+      allow delete: if isValidChatId(msgId) && (
+        isGborgesOwner() ||
+        (isAuthenticated() &&
+         resource.data.get('studentUid', '') == request.auth.uid &&
+         resource.data.get('senderId', '') == request.auth.uid)
+      );
+    }
+
+    // Exclusive Isolated Chat for Insanos MC / Lokas MC Students <-> IMO Admins (separated from regular students/teachers)
+    match /insanos_chats/{msgId} {
+      allow get: if isValidChatId(msgId) && (
+        isAdmin() ||
+        (isAuthenticated() &&
+         resource.data.get('studentUid', '') == request.auth.uid &&
+         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         getUserData().get('insanosApprovalStatus', '') == 'approved')
+      );
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.get('studentUid', '') == request.auth.uid);
+      allow create: if isAuthenticated() &&
+        isValidChatId(msgId) &&
+        isValidExclusiveSchoolChat(request.resource.data, 'insanos') && (
+          (isAdmin() && request.resource.data.senderRole == 'owner') ||
+          (request.resource.data.studentUid == request.auth.uid &&
+           request.resource.data.senderId == request.auth.uid &&
+           request.resource.data.senderRole == 'student' &&
+           exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+           getUserData().get('insanosApprovalStatus', '') == 'approved')
+        );
+      allow update: if isAdmin() && isValidChatId(msgId) && isValidExclusiveSchoolChat(request.resource.data, 'insanos');
+      allow delete: if isValidChatId(msgId) && (
+        isAdmin() ||
+        (isAuthenticated() &&
+         resource.data.get('studentUid', '') == request.auth.uid &&
+         resource.data.get('senderId', '') == request.auth.uid)
+      );
+    }
+
+    // ONG IMO (SCFV) - Isolated Admin Donations Control & Public Zero-PII Transparency Wall / Events
+    function isOngOwner() {
+      return isAuthenticated() &&
+        request.auth.token.email != null &&
+        request.auth.token.email.lower() == "ronanmusico31@gmail.com";
+    }
+
+    function isValidOngId(docId) {
+      return docId is string && docId.size() > 0 && docId.size() <= 128 && docId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOngDonation(data) {
+      return data.keys().hasAll([
+          'id', 'donorName', 'donorType', 'itemCategory', 'itemDescription',
+          'quantity', 'unitLabel', 'donationDate', 'discountPercent', 'discountApplied', 'status'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'donorName', 'donorPhone', 'donorEmail', 'donorType', 'linkedStudentId',
+          'itemCategory', 'itemDescription', 'quantity', 'unitLabel', 'donationDate',
+          'discountPercent', 'discountApplied', 'discountNotes', 'campaignMonth', 'status',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidOngId(data.id) &&
+        data.donorName is string && data.donorName.size() > 0 && data.donorName.size() <= 150 &&
+        (!('donorPhone' in data) || (data.donorPhone is string && data.donorPhone.size() <= 40)) &&
+        (!('donorEmail' in data) || (data.donorEmail is string && data.donorEmail.size() <= 200)) &&
+        data.donorType in ['aluno_imo', 'nao_aluno'] &&
+        (!('linkedStudentId' in data) || (data.linkedStudentId is string && data.linkedStudentId.size() <= 128)) &&
+        data.itemCategory in ['brinquedos', 'alimentos', 'roupas', 'agasalhos', 'misto'] &&
+        data.itemDescription is string && data.itemDescription.size() > 0 && data.itemDescription.size() <= 500 &&
+        (data.quantity is int || data.quantity is float) && data.quantity >= 0 &&
+        data.unitLabel is string && data.unitLabel.size() > 0 && data.unitLabel.size() <= 40 &&
+        isValidDateId(data.donationDate) &&
+        (data.discountPercent is int || data.discountPercent is float) && data.discountPercent >= 0 && data.discountPercent <= 100 &&
+        data.discountApplied is bool &&
+        (!('discountNotes' in data) || (data.discountNotes is string && data.discountNotes.size() <= 300)) &&
+        (!('campaignMonth' in data) || (data.campaignMonth is string && data.campaignMonth.size() <= 60)) &&
+        data.status in ['recebido', 'em_triagem', 'entregue'] &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidOngTransparency(data) {
+      return data.keys().hasAll([
+          'id', 'entryType', 'title', 'category', 'monthRef', 'quantityText', 'summary', 'publishedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'entryType', 'title', 'category', 'monthRef', 'quantityText', 'beneficiariesText',
+          'summary', 'totalToys', 'totalFood', 'totalClothes', 'totalWinterCoats',
+          'totalDonationsCount', 'totalDiscountsGranted', 'publishedAt', 'updatedAt', 'updatedBy'
+        ]) &&
+        isValidOngId(data.id) &&
+        data.entryType in ['summary', 'report'] &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 160 &&
+        data.category in ['brinquedos', 'alimentos', 'roupas', 'agasalhos', 'misto', 'geral'] &&
+        data.monthRef is string && data.monthRef.size() > 0 && data.monthRef.size() <= 60 &&
+        data.quantityText is string && data.quantityText.size() > 0 && data.quantityText.size() <= 120 &&
+        (!('beneficiariesText' in data) || (data.beneficiariesText is string && data.beneficiariesText.size() <= 200)) &&
+        data.summary is string && data.summary.size() > 0 && data.summary.size() <= 2000 &&
+        (!('totalToys' in data) || ((data.totalToys is int || data.totalToys is float) && data.totalToys >= 0)) &&
+        (!('totalFood' in data) || ((data.totalFood is int || data.totalFood is float) && data.totalFood >= 0)) &&
+        (!('totalClothes' in data) || ((data.totalClothes is int || data.totalClothes is float) && data.totalClothes >= 0)) &&
+        (!('totalWinterCoats' in data) || ((data.totalWinterCoats is int || data.totalWinterCoats is float) && data.totalWinterCoats >= 0)) &&
+        (!('totalDonationsCount' in data) || ((data.totalDonationsCount is int || data.totalDonationsCount is float) && data.totalDonationsCount >= 0)) &&
+        (!('totalDiscountsGranted' in data) || ((data.totalDiscountsGranted is int || data.totalDiscountsGranted is float) && data.totalDiscountsGranted >= 0)) &&
+        isValidDateId(data.publishedAt) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50)) &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200));
+    }
+
+    function isValidOngEvent(data) {
+      return data.keys().hasAll(['id', 'title', 'dateStr', 'category', 'publishedToAcademicCalendar']) &&
+        data.keys().hasOnly([
+          'id', 'title', 'dateStr', 'endDateStr', 'time', 'category',
+          'scfvMonthNumber', 'colorTheme', 'location', 'description',
+          'publishedToAcademicCalendar', 'academicEventId', 'createdAt', 'updatedAt', 'createdBy'
+        ]) &&
+        isValidOngId(data.id) &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 150 &&
+        isValidDateId(data.dateStr) &&
+        (!('endDateStr' in data) || data.endDateStr == '' || isValidDateId(data.endDateStr)) &&
+        (!('time' in data) || (data.time is string && data.time.size() <= 40)) &&
+        data.category in ['academico', 'cultural', 'musica', 'entretenimento', 'workshop', 'recesso'] &&
+        (!('scfvMonthNumber' in data) || ((data.scfvMonthNumber is int || data.scfvMonthNumber is float) && data.scfvMonthNumber >= 1 && data.scfvMonthNumber <= 12)) &&
+        (!('colorTheme' in data) || (data.colorTheme is string && data.colorTheme.size() <= 120)) &&
+        (!('location' in data) || (data.location is string && data.location.size() <= 200)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 1500)) &&
+        data.publishedToAcademicCalendar is bool &&
+        (!('academicEventId' in data) || (data.academicEventId is string && data.academicEventId.size() <= 128)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50)) &&
+        (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 200));
+    }
+
+    match /ong_donations/{donationId} {
+      allow get: if isOngOwner() && isValidOngId(donationId);
+      allow list: if isOngOwner();
+      allow create, update: if isOngOwner() && isValidOngId(donationId) && request.resource.data.id == donationId && isValidOngDonation(request.resource.data);
+      allow delete: if isOngOwner() && isValidOngId(donationId);
+    }
+
+    match /ong_transparency/{entryId} {
+      allow get: if isValidOngId(entryId);
+      allow list: if true;
+      allow create, update: if isOngOwner() && isValidOngId(entryId) && request.resource.data.id == entryId && isValidOngTransparency(request.resource.data);
+      allow delete: if isOngOwner() && isValidOngId(entryId);
+    }
+
+    match /ong_events/{eventId} {
+      allow get: if isValidOngId(eventId);
+      allow list: if true;
+      allow create, update: if isOngOwner() && isValidOngId(eventId) && request.resource.data.id == eventId && isValidOngEvent(request.resource.data);
+      allow delete: if isOngOwner() && isValidOngId(eventId);
+    }
+
+    // Chat Media & Document Attachments (Photos, Videos, PDFs, Audio, Documents)
+    // Strictly enforces the exact same room isolation as each source chat collection.
+    function isValidChunkId(chunkId) {
+      return chunkId is string && chunkId.matches('^[0-9]{1,2}$');
+    }
+
+    function isValidChatAttachmentDoc(data) {
+      return data.keys().hasAll([
+          'id', 'chatCollection', 'chatRoomId', 'studentId', 'senderId',
+          'name', 'mimeType', 'kind', 'size', 'chunkCount', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'chatCollection', 'chatRoomId', 'studentId', 'senderId',
+          'name', 'mimeType', 'kind', 'size', 'chunkCount', 'createdAt'
+        ]) &&
+        isValidChatId(data.id) &&
+        data.chatCollection in ['private_chats', 'admin_student_chats', 'insanos_chats', 'gborges_chats'] &&
+        data.chatRoomId is string && data.chatRoomId.size() > 0 && data.chatRoomId.size() <= 200 &&
+        data.studentId is string && data.studentId.size() > 0 && data.studentId.size() <= 128 &&
+        data.senderId is string && data.senderId == request.auth.uid && data.senderId.size() <= 128 &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 180 &&
+        data.mimeType is string && data.mimeType.size() > 0 && data.mimeType.size() <= 120 &&
+        data.kind in ['image', 'video', 'pdf', 'audio', 'document'] &&
+        (data.size is int || data.size is float) && data.size > 0 && data.size <= 20971520 &&
+        (data.chunkCount is int || data.chunkCount is float) && data.chunkCount >= 1 && data.chunkCount <= 45 &&
+        data.createdAt is string && data.createdAt.size() <= 50;
+    }
+
+    function isValidChatAttachmentChunk(data) {
+      return data.keys().hasAll(['index', 'data']) &&
+        data.keys().hasOnly(['index', 'data']) &&
+        data.index is int && data.index >= 0 && data.index < 45 &&
+        data.data is string && data.data.size() > 0 && data.data.size() <= 750000;
+    }
+
+    function canAccessChatAttachment(data) {
+      return isAuthenticated() && (
+        (data.chatCollection == 'private_chats' && (
+          isAdmin() || isTeacher() || data.studentId == request.auth.uid
+        )) ||
+        (data.chatCollection == 'admin_student_chats' && (
+          isAdmin() || data.studentId == request.auth.uid
+        )) ||
+        (data.chatCollection == 'insanos_chats' && (
+          isAdmin() || (
+            data.studentId == request.auth.uid &&
+            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            getUserData().get('insanosApprovalStatus', '') == 'approved'
+          )
+        )) ||
+        (data.chatCollection == 'gborges_chats' && (
+          isGborgesOwner() || (
+            data.studentId == request.auth.uid &&
+            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            getUserData().get('gborgesApprovalStatus', '') == 'approved'
+          )
+        ))
+      );
+    }
+
+    function canDeleteChatAttachment(data) {
+      return isAuthenticated() && (
+        (data.chatCollection == 'private_chats' && (isAdmin() || data.senderId == request.auth.uid)) ||
+        (data.chatCollection == 'admin_student_chats' && (isAdmin() || data.senderId == request.auth.uid)) ||
+        (data.chatCollection == 'insanos_chats' && (isAdmin() || data.senderId == request.auth.uid)) ||
+        (data.chatCollection == 'gborges_chats' && (isGborgesOwner() || data.senderId == request.auth.uid))
+      );
+    }
+
+    match /chat_attachments/{attachmentId} {
+      allow get: if isValidChatId(attachmentId) && canAccessChatAttachment(resource.data);
+      allow list: if false;
+      allow create: if isValidChatId(attachmentId) &&
+        request.resource.data.id == attachmentId &&
+        isValidChatAttachmentDoc(request.resource.data) &&
+        canAccessChatAttachment(request.resource.data);
+      allow update: if false;
+      allow delete: if isValidChatId(attachmentId) && canDeleteChatAttachment(resource.data);
+
+      match /chunks/{chunkId} {
+        allow get: if isValidChatId(attachmentId) &&
+          isValidChunkId(chunkId) &&
+          exists(/databases/$(database)/documents/chat_attachments/$(attachmentId)) &&
+          canAccessChatAttachment(get(/databases/$(database)/documents/chat_attachments/$(attachmentId)).data);
+        allow list: if isValidChatId(attachmentId) &&
+          exists(/databases/$(database)/documents/chat_attachments/$(attachmentId)) &&
+          canAccessChatAttachment(get(/databases/$(database)/documents/chat_attachments/$(attachmentId)).data);
+        allow create: if isValidChatId(attachmentId) &&
+          isValidChunkId(chunkId) &&
+          isValidChatAttachmentChunk(request.resource.data) &&
+          exists(/databases/$(database)/documents/chat_attachments/$(attachmentId)) &&
+          get(/databases/$(database)/documents/chat_attachments/$(attachmentId)).data.senderId == request.auth.uid &&
+          canAccessChatAttachment(get(/databases/$(database)/documents/chat_attachments/$(attachmentId)).data);
+        allow update: if false;
+        allow delete: if isValidChatId(attachmentId) &&
+          isValidChunkId(chunkId) &&
+          exists(/databases/$(database)/documents/chat_attachments/$(attachmentId)) &&
+          canDeleteChatAttachment(get(/databases/$(database)/documents/chat_attachments/$(attachmentId)).data);
+      }
+    }
+
+    // Ephemeral Smart TV Casting Sessions (Zero PII, 6-digit code lookup only, non-listable)
+    function isValidTvCode(code) {
+      return code is string && code.matches('^[0-9]{6}$');
+    }
+
+    function isValidTvCastSession(data, code) {
+      return data.keys().hasAll(['code', 'senderId', 'mode', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'code', 'senderId', 'mode', 'status', 'offer', 'answer',
+          'boardTitle', 'boardContent', 'boardFontSize', 'boardTheme',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.code == code &&
+        data.senderId is string && data.senderId.size() > 0 && data.senderId.size() <= 128 &&
+        data.mode in ['idle', 'screen', 'camera', 'board'] &&
+        data.status in ['waiting', 'connecting', 'connected', 'ended'] &&
+        (!('offer' in data) || data.offer == null || (data.offer is string && data.offer.size() <= 30000)) &&
+        (!('answer' in data) || data.answer == null || (data.answer is string && data.answer.size() <= 30000)) &&
+        (!('boardTitle' in data) || (data.boardTitle is string && data.boardTitle.size() <= 150)) &&
+        (!('boardContent' in data) || (data.boardContent is string && data.boardContent.size() <= 5500)) &&
+        (!('boardFontSize' in data) || data.boardFontSize in ['normal', 'large', 'xlarge']) &&
+        (!('boardTheme' in data) || data.boardTheme in ['dark', 'light']) &&
+        data.createdAt is string && data.createdAt.size() <= 50 &&
+        data.updatedAt is string && data.updatedAt.size() <= 50;
+    }
+
+    function isValidTvCandidate(data) {
+      return data.keys().hasAll(['candidate', 'createdAt']) &&
+        data.keys().hasOnly(['candidate', 'createdAt']) &&
+        data.candidate is string && data.candidate.size() > 0 && data.candidate.size() <= 4000 &&
+        data.createdAt is string && data.createdAt.size() <= 50;
+    }
+
+    match /tv_cast_sessions/{code} {
+      allow get: if isValidTvCode(code);
+      allow list: if false;
+      allow create: if isAuthenticated() &&
+        isValidTvCode(code) &&
+        request.resource.data.senderId == request.auth.uid &&
+        isValidTvCastSession(request.resource.data, code);
+      allow update: if isValidTvCode(code) &&
+        isValidTvCastSession(request.resource.data, code) &&
+        request.resource.data.code == resource.data.code &&
+        request.resource.data.senderId == resource.data.senderId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        (
+          (isAuthenticated() && resource.data.senderId == request.auth.uid) ||
+          (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answer', 'status', 'updatedAt']) &&
+            request.resource.data.status in ['connecting', 'connected']
+          )
+        );
+      allow delete: if isAuthenticated() &&
+        isValidTvCode(code) &&
+        (resource.data.senderId == request.auth.uid || isAdmin());
+
+      match /sender_candidates/{candidateId} {
+        allow get, list: if isValidTvCode(code) &&
+          exists(/databases/$(database)/documents/tv_cast_sessions/$(code));
+        allow create: if isAuthenticated() &&
+          isValidTvCode(code) &&
+          exists(/databases/$(database)/documents/tv_cast_sessions/$(code)) &&
+          get(/databases/$(database)/documents/tv_cast_sessions/$(code)).data.senderId == request.auth.uid &&
+          isValidTvCandidate(request.resource.data);
+        allow update: if false;
+        allow delete: if isAuthenticated() &&
+          isValidTvCode(code) &&
+          exists(/databases/$(database)/documents/tv_cast_sessions/$(code)) &&
+          (get(/databases/$(database)/documents/tv_cast_sessions/$(code)).data.senderId == request.auth.uid || isAdmin());
+      }
+
+      match /receiver_candidates/{candidateId} {
+        allow get, list: if isAuthenticated() &&
+          isValidTvCode(code) &&
+          exists(/databases/$(database)/documents/tv_cast_sessions/$(code)) &&
+          get(/databases/$(database)/documents/tv_cast_sessions/$(code)).data.senderId == request.auth.uid;
+        allow create: if isValidTvCode(code) &&
+          exists(/databases/$(database)/documents/tv_cast_sessions/$(code)) &&
+          isValidTvCandidate(request.resource.data);
+        allow update: if false;
+        allow delete: if isAuthenticated() &&
+          isValidTvCode(code) &&
+          exists(/databases/$(database)/documents/tv_cast_sessions/$(code)) &&
+          (get(/databases/$(database)/documents/tv_cast_sessions/$(code)).data.senderId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // IMO Aulas de Inglês • Teacher Milenne (Strictly Isolated Schedule + Authenticated-Only Access)
+    function isEnglishAdminEmail() {
+      return isAuthenticated() &&
+        request.auth.token.email != null &&
+        request.auth.token.email.lower() == "milenne.css@gmail.com";
+    }
+
+    function isEnglishManager() {
+      return isAdmin() || isEnglishAdminEmail() || (
+        isAuthenticated() &&
+        request.auth.token.email != null &&
+        exists(/databases/$(database)/documents/english_managers/$(request.auth.token.email.lower())) &&
+        get(/databases/$(database)/documents/english_managers/$(request.auth.token.email.lower())).data.get('active', false) == true
+      );
+    }
+
+    function isValidEnglishId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEnglishManagerDoc(data, emailId) {
+      return data.keys().hasAll(['email', 'active']) &&
+        data.keys().hasOnly(['email', 'active', 'name', 'updatedAt', 'updatedBy']) &&
+        data.email is string && data.email.lower() == emailId && data.email.size() <= 200 &&
+        data.active is bool &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 100)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50)) &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200));
+    }
+
+    function isValidEnglishSettings(data) {
+      return data.keys().hasAll(['teacherName', 'headline', 'subtitle', 'levelRangeLabel']) &&
+        data.keys().hasOnly([
+          'teacherName', 'headline', 'subtitle', 'levelRangeLabel', 'targetAudienceLabel',
+          'recordedPriceLabel', 'livePrivatePriceLabel', 'livePairPriceLabel',
+          'whatsappNumber', 'enrollmentNotes', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.teacherName is string && data.teacherName.size() > 0 && data.teacherName.size() <= 100 &&
+        data.headline is string && data.headline.size() > 0 && data.headline.size() <= 160 &&
+        data.subtitle is string && data.subtitle.size() > 0 && data.subtitle.size() <= 500 &&
+        data.levelRangeLabel is string && data.levelRangeLabel.size() > 0 && data.levelRangeLabel.size() <= 120 &&
+        (!('targetAudienceLabel' in data) || (data.targetAudienceLabel is string && data.targetAudienceLabel.size() <= 160)) &&
+        (!('recordedPriceLabel' in data) || (data.recordedPriceLabel is string && data.recordedPriceLabel.size() <= 100)) &&
+        (!('livePrivatePriceLabel' in data) || (data.livePrivatePriceLabel is string && data.livePrivatePriceLabel.size() <= 100)) &&
+        (!('livePairPriceLabel' in data) || (data.livePairPriceLabel is string && data.livePairPriceLabel.size() <= 100)) &&
+        (!('whatsappNumber' in data) || (data.whatsappNumber is string && data.whatsappNumber.size() <= 20)) &&
+        (!('enrollmentNotes' in data) || (data.enrollmentNotes is string && data.enrollmentNotes.size() <= 600)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50)) &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200));
+    }
+
+    function isValidEnglishLesson(data) {
+      return data.keys().hasAll([
+          'id', 'season', 'order', 'title', 'songTitle', 'level',
+          'durationMin', 'videoUrl', 'accessType', 'published'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'season', 'order', 'title', 'songTitle', 'artistName', 'level',
+          'durationMin', 'videoUrl', 'pdfUrl', 'originalTrackUrl',
+          'connectedSpeechNotes', 'vocabularyNotes', 'accessType', 'published',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidEnglishId(data.id) &&
+        data.season is string && data.season.size() > 0 && data.season.size() <= 120 &&
+        (data.order is int || data.order is float) && data.order >= 1 &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 160 &&
+        data.songTitle is string && data.songTitle.size() > 0 && data.songTitle.size() <= 160 &&
+        (!('artistName' in data) || (data.artistName is string && data.artistName.size() <= 120)) &&
+        data.level in ['A1', 'A2', 'B1'] &&
+        (data.durationMin is int || data.durationMin is float) && data.durationMin >= 1 && data.durationMin <= 180 &&
+        data.videoUrl is string && data.videoUrl.size() > 0 && data.videoUrl.size() <= 600 && data.videoUrl.matches('^https?://.*') &&
+        (!('pdfUrl' in data) || (data.pdfUrl is string && data.pdfUrl.size() <= 600 && (data.pdfUrl == '' || data.pdfUrl.matches('^https?://.*')))) &&
+        (!('originalTrackUrl' in data) || (data.originalTrackUrl is string && data.originalTrackUrl.size() <= 600 && (data.originalTrackUrl == '' || data.originalTrackUrl.matches('^https?://.*')))) &&
+        (!('connectedSpeechNotes' in data) || (data.connectedSpeechNotes is string && data.connectedSpeechNotes.size() <= 800)) &&
+        (!('vocabularyNotes' in data) || (data.vocabularyNotes is string && data.vocabularyNotes.size() <= 800)) &&
+        data.accessType in ['free_imo', 'enrolled_only'] &&
+        data.published is bool &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidEnglishStudent(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'email', 'modality', 'level', 'billingType',
+          'tuitionValue', 'status', 'hasRecordedAccess'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'name', 'email', 'phone', 'modality', 'level', 'billingType',
+          'tuitionValue', 'dueDay', 'firstDueMonth', 'status', 'hasRecordedAccess',
+          'weeklySlots', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidEnglishId(data.id) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
+        data.email is string && data.email.size() > 0 && data.email.size() <= 200 && data.email == data.email.lower() &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 40)) &&
+        data.modality in ['Ao Vivo • Particular', 'Ao Vivo • Dupla', 'Videoaulas Gravadas', 'Combo Videoaulas + Ao Vivo'] &&
+        data.level in ['A1', 'A2', 'B1'] &&
+        data.billingType in ['mensal', 'por_aula', 'pacote'] &&
+        (data.tuitionValue is int || data.tuitionValue is float) && data.tuitionValue >= 0 &&
+        (!('dueDay' in data) || ((data.dueDay is int || data.dueDay is float) && data.dueDay >= 1 && data.dueDay <= 31)) &&
+        (!('firstDueMonth' in data) || (data.firstDueMonth is string && data.firstDueMonth.size() <= 7 && data.firstDueMonth.matches('^[0-9]{4}-[0-9]{2}$'))) &&
+        data.status in ['Ativo', 'Pausado', 'Encerrado'] &&
+        data.hasRecordedAccess is bool &&
+        (!('weeklySlots' in data) || (data.weeklySlots is list && data.weeklySlots.size() <= 30 && (data.weeklySlots.size() == 0 || data.weeklySlots[0] is string))) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidEnglishSchedule(data) {
+      return data.keys().hasAll(['id', 'day', 'hourRange', 'slotMode', 'studentIds']) &&
+        data.keys().hasOnly([
+          'id', 'day', 'hourRange', 'slotMode', 'activity', 'notes',
+          'studentIds', 'manualBlock', 'updatedAt'
+        ]) &&
+        isValidEnglishId(data.id) &&
+        data.day in ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo'] &&
+        data.hourRange is string && data.hourRange.size() > 0 && data.hourRange.size() <= 30 &&
+        data.slotMode in ['disponivel_particular', 'disponivel_dupla', 'ocupado', 'bloqueado'] &&
+        (!('activity' in data) || (data.activity is string && data.activity.size() <= 120)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+        data.studentIds is list && data.studentIds.size() <= 10 && (data.studentIds.size() == 0 || data.studentIds[0] is string) &&
+        (!('manualBlock' in data) || data.manualBlock is bool) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidEnglishPublicSlot(data) {
+      return data.keys().hasAll(['id', 'day', 'hourRange', 'availability', 'bookedCount', 'maxCapacity']) &&
+        data.keys().hasOnly([
+          'id', 'day', 'hourRange', 'availability', 'bookedCount',
+          'maxCapacity', 'label', 'updatedAt'
+        ]) &&
+        isValidEnglishId(data.id) &&
+        data.day in ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo'] &&
+        data.hourRange is string && data.hourRange.size() > 0 && data.hourRange.size() <= 30 &&
+        data.availability in ['open_private', 'open_pair', 'booked', 'blocked'] &&
+        (data.bookedCount is int || data.bookedCount is float) && data.bookedCount >= 0 && data.bookedCount <= 10 &&
+        (data.maxCapacity is int || data.maxCapacity is float) && data.maxCapacity >= 0 && data.maxCapacity <= 10 &&
+        (!('label' in data) || (data.label is string && data.label.size() <= 80)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidEnglishBookingRequest(data) {
+      return data.keys().hasAll(['id', 'userId', 'userName', 'userEmail', 'modality', 'level', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'userName', 'userEmail', 'phone', 'modality', 'level',
+          'preferredDay', 'preferredHourRange', 'notes', 'status', 'linkedStudentId',
+          'reviewedBy', 'reviewedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidEnglishId(data.id) &&
+        data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+        data.userName is string && data.userName.size() > 0 && data.userName.size() <= 150 &&
+        data.userEmail is string && data.userEmail.size() > 0 && data.userEmail.size() <= 200 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 40)) &&
+        data.modality in ['Ao Vivo • Particular', 'Ao Vivo • Dupla', 'Videoaulas Gravadas', 'Combo Videoaulas + Ao Vivo'] &&
+        data.level in ['A1', 'A2', 'B1'] &&
+        (!('preferredDay' in data) || (data.preferredDay is string && data.preferredDay.size() <= 20)) &&
+        (!('preferredHourRange' in data) || (data.preferredHourRange is string && data.preferredHourRange.size() <= 30)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 800)) &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        (!('linkedStudentId' in data) || (data.linkedStudentId is string && data.linkedStudentId.size() <= 128)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 200)) &&
+        (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 50)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidEnglishPayment(data) {
+      return data.keys().hasAll([
+          'id', 'monthKey', 'studentId', 'studentName', 'billingType',
+          'unitValue', 'lessonsCount', 'expectedAmount', 'paidAmount', 'status'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'monthKey', 'studentId', 'studentName', 'billingType',
+          'unitValue', 'lessonsCount', 'expectedAmount', 'paidAmount',
+          'dueDay', 'dueMonth', 'status', 'paymentMethod', 'paidAt', 'notes', 'updatedAt'
+        ]) &&
+        isValidEnglishId(data.id) &&
+        data.monthKey is string && data.monthKey.size() == 7 && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
+        data.studentId is string && data.studentId.size() > 0 && data.studentId.size() <= 128 &&
+        data.studentName is string && data.studentName.size() > 0 && data.studentName.size() <= 150 &&
+        data.billingType in ['mensal', 'por_aula', 'pacote'] &&
+        (data.unitValue is int || data.unitValue is float) && data.unitValue >= 0 &&
+        (data.lessonsCount is int || data.lessonsCount is float) && data.lessonsCount >= 0 &&
+        (data.expectedAmount is int || data.expectedAmount is float) && data.expectedAmount >= 0 &&
+        (data.paidAmount is int || data.paidAmount is float) && data.paidAmount >= 0 &&
+        (!('dueDay' in data) || ((data.dueDay is int || data.dueDay is float) && data.dueDay >= 1 && data.dueDay <= 31)) &&
+        (!('dueMonth' in data) || (data.dueMonth is string && data.dueMonth.size() <= 7 && data.dueMonth.matches('^[0-9]{4}-[0-9]{2}$'))) &&
+        data.status in ['pago', 'pendente', 'parcial'] &&
+        (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 60)) &&
+        (!('paidAt' in data) || (data.paidAt is string && data.paidAt.size() <= 40)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    match /english_managers/{emailId} {
+      allow get: if emailId is string && emailId.size() <= 200 && (
+        isAdmin() ||
+        (isAuthenticated() &&
+          request.auth.token.email != null &&
+          request.auth.token.email.lower() == emailId)
+      );
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && emailId is string && emailId.size() <= 200 && isValidEnglishManagerDoc(request.resource.data, emailId);
+      allow delete: if isAdmin() && emailId is string && emailId.size() <= 200;
+    }
+
+    match /english_settings/{settingId} {
+      allow get: if isAuthenticated() && settingId == 'config';
+      allow list: if isAuthenticated();
+      allow create, update: if isEnglishManager() && settingId == 'config' && isValidEnglishSettings(request.resource.data);
+      allow delete: if isAdmin() && settingId == 'config';
+    }
+
+    match /english_lessons/{lessonId} {
+      allow get: if isAuthenticated() && isValidEnglishId(lessonId);
+      allow list: if isAuthenticated();
+      allow create, update: if isEnglishManager() && isValidEnglishId(lessonId) && request.resource.data.id == lessonId && isValidEnglishLesson(request.resource.data);
+      allow delete: if isEnglishManager() && isValidEnglishId(lessonId);
+    }
+
+    match /english_students/{studentId} {
+      allow get: if isValidEnglishId(studentId) && (
+        isEnglishManager() ||
+        (isAuthenticated() &&
+          request.auth.token.email != null &&
+          resource.data.email == request.auth.token.email.lower())
+      );
+      allow list: if isEnglishManager() || (
+        isAuthenticated() &&
+        request.auth.token.email != null &&
+        resource.data.email == request.auth.token.email.lower()
+      );
+      allow create, update: if isEnglishManager() && isValidEnglishId(studentId) && request.resource.data.id == studentId && isValidEnglishStudent(request.resource.data);
+      allow delete: if isEnglishManager() && isValidEnglishId(studentId);
+    }
+
+    match /english_schedules/{slotId} {
+      allow get: if isEnglishManager() && isValidEnglishId(slotId);
+      allow list: if isEnglishManager();
+      allow create, update: if isEnglishManager() && isValidEnglishId(slotId) && request.resource.data.id == slotId && isValidEnglishSchedule(request.resource.data);
+      allow delete: if isEnglishManager() && isValidEnglishId(slotId);
+    }
+
+    match /english_public_slots/{slotId} {
+      allow get: if isAuthenticated() && isValidEnglishId(slotId);
+      allow list: if isAuthenticated();
+      allow create, update: if isEnglishManager() && isValidEnglishId(slotId) && request.resource.data.id == slotId && isValidEnglishPublicSlot(request.resource.data);
+      allow delete: if isEnglishManager() && isValidEnglishId(slotId);
+    }
+
+    match /english_booking_requests/{requestId} {
+      allow get: if isValidEnglishId(requestId) && (
+        isEnglishManager() ||
+        (isAuthenticated() && resource.data.userId == request.auth.uid)
+      );
+      allow list: if isEnglishManager() || (
+        isAuthenticated() && resource.data.userId == request.auth.uid
+      );
+      allow create: if isValidEnglishId(requestId) &&
+        request.resource.data.id == requestId &&
+        isValidEnglishBookingRequest(request.resource.data) && (
+          isEnglishManager() ||
+          (isAuthenticated() &&
+            request.resource.data.userId == request.auth.uid &&
+            request.resource.data.status == 'pending')
+        );
+      allow update: if isEnglishManager() && isValidEnglishId(requestId) && request.resource.data.id == requestId && isValidEnglishBookingRequest(request.resource.data);
+      allow delete: if isValidEnglishId(requestId) && (
+        isEnglishManager() ||
+        (isAuthenticated() && resource.data.userId == request.auth.uid && resource.data.status == 'pending')
+      );
+    }
+
+    match /english_payments/{paymentId} {
+      allow get: if isEnglishManager() && isValidEnglishId(paymentId);
+      allow list: if isEnglishManager();
+      allow create, update: if isEnglishManager() && isValidEnglishId(paymentId) && request.resource.data.id == paymentId && isValidEnglishPayment(request.resource.data);
+      allow delete: if isEnglishManager() && isValidEnglishId(paymentId);
+    }
+
+    match /english_attendance/{studentId} {
+      allow get: if isEnglishManager() && isValidEnglishId(studentId);
+      allow list: if isEnglishManager();
+      allow create, update: if isEnglishManager() && isValidEnglishId(studentId) && isValidGborgesAttendance(request.resource.data);
+      allow delete: if isEnglishManager() && isValidEnglishId(studentId);
+    }
+
+    match /english_closures/{dateStr} {
+      allow get: if isEnglishManager() && isValidDateId(dateStr);
+      allow list: if isEnglishManager();
+      allow create, update: if isEnglishManager() && isValidDateId(dateStr) && isValidGborgesClosure(request.resource.data);
+      allow delete: if isEnglishManager() && isValidDateId(dateStr);
+    }
+
+    function isValidEnglishLiveRoom(data, roomId) {
+      return data.keys().hasAll(['roomId', 'teacherUid', 'active']) &&
+        data.keys().hasOnly([
+          'roomId', 'teacherUid', 'teacherName', 'active', 'classType',
+          'invitedStudents', 'startedAt', 'endedAt', 'activeSharedBooklet', 'studioSync'
+        ]) &&
+        isValidEnglishId(data.roomId) &&
+        data.roomId == roomId &&
+        data.teacherUid is string && data.teacherUid.size() > 0 && data.teacherUid.size() <= 128 &&
+        (!('teacherName' in data) || (data.teacherName is string && data.teacherName.size() <= 150)) &&
+        data.active is bool &&
+        (!('classType' in data) || data.classType in ['individual', 'group']) &&
+        (!('invitedStudents' in data) || (data.invitedStudents is list && data.invitedStudents.size() <= 50)) &&
+        (!('activeSharedBooklet' in data) || data.activeSharedBooklet == null || data.activeSharedBooklet is map) &&
+        (!('studioSync' in data) || data.studioSync is map);
+    }
+
+    match /english_live_rooms/{roomId} {
+      allow get: if isValidEnglishId(roomId) && (
+        isEnglishManager() ||
+        (isAuthenticated() && resource.data.active == true)
+      );
+      allow list: if isEnglishManager() || (isAuthenticated() && resource.data.active == true);
+      allow create, update: if isEnglishManager() && isValidEnglishId(roomId) && isValidEnglishLiveRoom(request.resource.data, roomId);
+      allow delete: if isEnglishManager() && isValidEnglishId(roomId);
+
+      match /webrtc_handshake/{documentId} {
+        allow get, list: if isAuthenticated() && isValidEnglishId(roomId) && (
+          isEnglishManager() ||
+          (exists(/databases/$(database)/documents/english_live_rooms/$(roomId)) &&
+           get(/databases/$(database)/documents/english_live_rooms/$(roomId)).data.active == true)
+        );
+        allow create, update: if isAuthenticated() && isValidEnglishId(roomId) && isValidEnglishId(documentId) &&
+          exists(/databases/$(database)/documents/english_live_rooms/$(roomId)) &&
+          (isEnglishManager() || get(/databases/$(database)/documents/english_live_rooms/$(roomId)).data.active == true);
+        allow delete: if isEnglishManager() && isValidEnglishId(roomId) && isValidEnglishId(documentId);
+      }
+
+      match /teacher_candidates/{documentId} {
+        allow get, list: if isAuthenticated() && isValidEnglishId(roomId) && (
+          isEnglishManager() ||
+          (exists(/databases/$(database)/documents/english_live_rooms/$(roomId)) &&
+           get(/databases/$(database)/documents/english_live_rooms/$(roomId)).data.active == true)
+        );
+        allow create, update, delete: if isEnglishManager() && isValidEnglishId(roomId) && isValidEnglishId(documentId) &&
+          exists(/databases/$(database)/documents/english_live_rooms/$(roomId));
+      }
+
+      match /student_candidates/{documentId} {
+        allow get, list: if isAuthenticated() && isValidEnglishId(roomId) && (
+          isEnglishManager() ||
+          (exists(/databases/$(database)/documents/english_live_rooms/$(roomId)) &&
+           get(/databases/$(database)/documents/english_live_rooms/$(roomId)).data.active == true)
+        );
+        allow create, update, delete: if isAuthenticated() && isValidEnglishId(roomId) && isValidEnglishId(documentId) &&
+          exists(/databases/$(database)/documents/english_live_rooms/$(roomId)) &&
+          (isEnglishManager() || get(/databases/$(database)/documents/english_live_rooms/$(roomId)).data.active == true);
+      }
+    }
+
+    // =========================================================================
+    // IMO RIFAS (Reusable Raffles)
+    // Only ronanmusico31@gmail.com can create, edit, mark numbers, draw, or delete.
+    // All other authenticated IMO users have strictly read-only visibility.
+    // Buyer phone numbers & private notes live in /owner_notes/{docId} (owner-only).
+    // =========================================================================
+    function isRaffleOwner() {
+      return isAuthenticated() &&
+        request.auth.token.email != null &&
+        request.auth.token.email.lower() == "ronanmusico31@gmail.com";
+    }
+
+    function isValidRaffleId(docId) {
+      return docId is string && docId.size() > 0 && docId.size() <= 128 && docId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRaffleDoc(data) {
+      return data.keys().hasAll(['id', 'title', 'ticketPrice', 'totalNumbers', 'theme', 'status', 'soldNumbers']) &&
+        data.keys().hasOnly([
+          'id', 'title', 'subtitle', 'description', 'imageUrl',
+          'ticketPrice', 'totalNumbers', 'drawDateLabel', 'pixKey', 'pixKeyType',
+          'contactPhone', 'theme', 'status', 'soldNumbers',
+          'winnerNumber', 'winnerName', 'drawPool', 'drawnAt',
+          'createdByEmail', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 160 &&
+        (!('subtitle' in data) || (data.subtitle is string && data.subtitle.size() <= 160)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 3000)) &&
+        (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 450000)) &&
+        (data.ticketPrice is int || data.ticketPrice is float) && data.ticketPrice >= 0 && data.ticketPrice <= 100000 &&
+        (data.totalNumbers is int || data.totalNumbers is float) && data.totalNumbers >= 2 && data.totalNumbers <= 2000 &&
+        (!('drawDateLabel' in data) || (data.drawDateLabel is string && data.drawDateLabel.size() <= 120)) &&
+        (!('pixKey' in data) || (data.pixKey is string && data.pixKey.size() <= 180)) &&
+        (!('pixKeyType' in data) || (data.pixKeyType is string && data.pixKeyType.size() <= 80)) &&
+        (!('contactPhone' in data) || (data.contactPhone is string && data.contactPhone.size() <= 40)) &&
+        data.theme in ['neon', 'gold', 'rose', 'emerald'] &&
+        data.status in ['active', 'drawn', 'closed'] &&
+        data.soldNumbers is map && data.soldNumbers.size() <= 2000 &&
+        (!('winnerNumber' in data) || data.winnerNumber == null || ((data.winnerNumber is int || data.winnerNumber is float) && data.winnerNumber >= 1 && data.winnerNumber <= 2000)) &&
+        (!('winnerName' in data) || data.winnerName == null || (data.winnerName is string && data.winnerName.size() <= 120)) &&
+        (!('drawPool' in data) || data.drawPool == null || data.drawPool in ['paid', 'marked', 'all']) &&
+        (!('drawnAt' in data) || data.drawnAt == null || (data.drawnAt is string && data.drawnAt.size() <= 64)) &&
+        (!('createdByEmail' in data) || (data.createdByEmail is string && data.createdByEmail.size() <= 200)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidRaffleContacts(data) {
+      return data.keys().hasAll(['entries']) &&
+        data.keys().hasOnly(['entries', 'updatedAt']) &&
+        data.entries is map && data.entries.size() <= 2000 &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    match /imo_raffles/{raffleId} {
+      allow get: if isAuthenticated() && isValidRaffleId(raffleId);
+      allow list: if isAuthenticated();
+      allow create, update: if isRaffleOwner() && isValidRaffleId(raffleId) && request.resource.data.id == raffleId && isValidRaffleDoc(request.resource.data);
+      allow delete: if isRaffleOwner() && isValidRaffleId(raffleId);
+
+      match /owner_notes/{docId} {
+        allow get, list: if isRaffleOwner() && isValidRaffleId(raffleId);
+        allow create, update: if isRaffleOwner() && isValidRaffleId(raffleId) && isValidRaffleId(docId) && isValidRaffleContacts(request.resource.data);
+        allow delete: if isRaffleOwner() && isValidRaffleId(raffleId) && isValidRaffleId(docId);
+      }
+    }
+
+    // Default deny as fallback
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
